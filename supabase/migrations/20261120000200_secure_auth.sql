@@ -31,6 +31,8 @@ create table if not exists public.admin_login_attempts (
   started_at timestamptz not null default now()
 );
 alter table public.participants add column if not exists session_token_hash text;
+-- Archive removed seats so their completed-round votes survive.
+alter table public.participants add column if not exists is_active boolean not null default true;
 create unique index if not exists participants_session_token_hash_idx
   on public.participants(session_token_hash) where session_token_hash is not null;
 -- Retire short, guessable legacy invite links without deleting tables/history.
@@ -138,7 +140,7 @@ begin
   if not found then raise no_data_found using message = 'Table not found'; end if;
   select * into hand from public.rounds where table_id = target.id order by round_number desc limit 1;
   select * into actor from public.participants
-    where table_id = target.id and session_token_hash = p_token_hash;
+    where table_id = target.id and session_token_hash = p_token_hash and is_active;
 
   if p_action = 'join' then
     participant := p_payload->'participant';
@@ -149,7 +151,7 @@ begin
         team = participant->>'team', last_seen_at = clock_timestamp() where id = actor.id;
     else
       if hand.reveal_started_at is not null and not hand.revealed then raise exception 'Reveal in progress'; end if;
-      if (select count(*) from public.participants where table_id = target.id) >= 20 then raise exception 'Table full'; end if;
+      if (select count(*) from public.participants where table_id = target.id and is_active) >= 20 then raise exception 'Table full'; end if;
       if not coalesce((participant->>'id') ~ '^[a-zA-Z0-9_-]{1,100}$', false) then raise exception 'Invalid participant ID'; end if;
       insert into public.participants(id, table_id, name, team, session_token_hash)
         values (participant->>'id', target.id, trim(participant->>'name'), participant->>'team', p_token_hash);
@@ -190,8 +192,8 @@ begin
         update public.rounds set task = p_payload->>'task' where id = hand.id;
       elsif p_action = 'start-reveal' then
         if hand.revealed then raise exception 'Already revealed'; end if;
-        if not exists (select 1 from public.participants where table_id = target.id and not is_dealer)
-          or exists (select 1 from public.participants p where p.table_id = target.id and not p.is_dealer
+        if not exists (select 1 from public.participants where table_id = target.id and is_active and not is_dealer)
+          or exists (select 1 from public.participants p where p.table_id = target.id and p.is_active and not p.is_dealer
             and not exists (select 1 from public.votes v where v.round_id = hand.id and v.participant_id = p.id)) then
           raise exception 'Waiting for votes';
         end if;
@@ -217,7 +219,11 @@ begin
         else
           member_id := p_payload->>'participantId';
           if member_id is null or member_id = actor.id then raise exception 'Cannot remove creator'; end if;
-          delete from public.participants where id = member_id and table_id = target.id and not is_creator;
+          update public.participants set is_active = false, session_token_hash = null
+            where id = member_id and table_id = target.id and not is_creator;
+          delete from public.votes v using public.participants p
+            where v.round_id = hand.id and v.participant_id = p.id and p.id = member_id
+              and p.table_id = target.id and not p.is_creator and not hand.revealed;
         end if;
       else
         raise exception 'Unknown action';

@@ -97,6 +97,46 @@ test("security migration and transactional permissions", async (t) => {
       await mutate("next-round", { roundId: "room-round", nextRoundId: "round-2", clearTask: true });
     });
 
+    await t.test("removing a seat preserves completed votes and revokes access", async () => {
+      await mutate("vote", { roundId: "round-2", participantId: "player", value: 13 }, playerHash);
+      await mutate("remove-member", { participantId: "player" });
+      assert.deepEqual((await db.query("select round_id, value from public.votes where participant_id='player'")).rows,
+        [{ round_id: "room-round", value: "5" }]);
+      assert.deepEqual((await db.query("select is_active, session_token_hash from public.participants where id='player'")).rows,
+        [{ is_active: false, session_token_hash: null }]);
+      await assert.rejects(mutate("vote", { roundId: "round-2", participantId: "player", value: 8 }, playerHash), /Seat required/);
+
+      // Removed seats do not block readiness, and removing after reveal must
+      // preserve the current round's votes as well as earlier rounds.
+      await mutate("vote", { roundId: "round-2", participantId: "room-creator", value: 8 });
+      await mutate("start-reveal", { roundId: "round-2" });
+      await db.query("update public.rounds set reveal_started_at = now() - interval '3 seconds' where id='round-2'");
+      await mutate("finish-reveal", { roundId: "round-2" });
+      await mutate("remove-member", { participantId: "player" });
+      assert.equal((await db.query("select count(*)::int as count from public.votes where round_id='room-round'")).rows[0].count, 2);
+
+      // A revoked token may join a new seat but cannot reclaim the archived ID.
+      await assert.rejects(mutate("join", { participant: { id: "player", name: "Player" } }, playerHash), /duplicate key/);
+      await mutate("join", { participant: { id: "returning-player", name: "Player" } }, playerHash);
+      await mutate("next-round", { roundId: "round-2", nextRoundId: "round-3", clearTask: true });
+      await mutate("vote", { roundId: "round-3", participantId: "room-creator", value: 8 });
+      await mutate("vote", { roundId: "round-3", participantId: "returning-player", value: 13 }, playerHash);
+      await mutate("start-reveal", { roundId: "round-3" });
+      await db.query("update public.rounds set reveal_started_at = now() - interval '3 seconds' where id='round-3'");
+      await mutate("finish-reveal", { roundId: "round-3" });
+      await mutate("remove-member", { participantId: "returning-player" });
+      assert.equal((await db.query("select value from public.votes where round_id='round-3' and participant_id='returning-player'")).rows[0].value, "13");
+    });
+
+    await t.test("inactive seats do not consume the table capacity", async () => {
+      await db.query(`insert into public.participants(id, table_id, name, is_active)
+        select 'archived-' || n, 'room', 'Archived', false from generate_series(1,20) n`);
+      await mutate("join", { participant: { id: "new-player", name: "New player" } }, outsiderHash);
+      await db.query(`insert into public.participants(id, table_id, name)
+        select 'active-' || n, 'room', 'Active' from generate_series(1,18) n`);
+      await assert.rejects(mutate("join", { participant: { id: "overflow", name: "Overflow" } }, "d".repeat(64)), /Table full/);
+    });
+
     await t.test("admin mutations recheck allowlist and atomically write audit records", async () => {
       const adminId = "11111111-1111-4111-8111-111111111111";
       await assert.rejects(db.query("select public.admin_mutate_table($1,'room','delete')", [adminId]), /Administrator access required/);

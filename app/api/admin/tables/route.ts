@@ -7,6 +7,7 @@ export async function GET(request: Request) {
   return withAdmin(request, async ({ client }) => {
     const result = await client.from("tables")
       .select("slug,name,updated_at,participants(count),rounds(round_number)")
+      .eq("participants.is_active", true)
       .order("updated_at", { ascending: false });
     if (result.error) return privateJson({ error: "Unable to load tables." }, 503);
     return privateJson({ tables: (result.data ?? []).map((table) => ({

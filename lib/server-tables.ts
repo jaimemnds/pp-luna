@@ -9,10 +9,10 @@ export async function loadTableFromSupabase(client: SupabaseClient, slug: string
   if (!result.data) return null;
   const table = result.data;
   const [participants, rounds, votes, actor] = await Promise.all([
-    client.from("participants").select("id,name,team,is_creator,is_dealer,joined_at,last_seen_at").eq("table_id", table.id).order("joined_at"),
+    client.from("participants").select("id,name,team,is_creator,is_dealer,joined_at,last_seen_at").eq("table_id", table.id).eq("is_active", true).order("joined_at"),
     client.from("rounds").select("*").eq("table_id", table.id).order("round_number"),
     client.from("votes").select("round_id,participant_id,value").eq("table_id", table.id),
-    tokenHash ? client.from("participants").select("id").eq("table_id", table.id).eq("session_token_hash", tokenHash).maybeSingle() : null,
+    tokenHash ? client.from("participants").select("id").eq("table_id", table.id).eq("is_active", true).eq("session_token_hash", tokenHash).maybeSingle() : null,
   ]);
   if (participants.error || rounds.error || votes.error || actor?.error) throw new Error("Unable to load table.");
   const votesByRound = new Map<string, Votes>();
